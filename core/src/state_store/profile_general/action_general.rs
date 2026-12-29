@@ -1,7 +1,7 @@
-use crate::{state_store::profiles::Profiles};
+use crate::{profile_kind::ProfileKind};
 
 pub enum ActionGeneral {
-    SelectProfile(Profiles),
+    SelectProfile(ProfileKind),
     Start,
     Exit,
 }

@@ -1,198 +1,105 @@
-use anyhow::{Context, Result, anyhow, bail};
+use std::time::Duration;
+use anyhow::Result;
 
-enum ActionCompositionRoot {
-    SwitchTo(Profiles),
+use tokio::sync::mpsc;
+
+use crate::profile::ProfileHandle;
+use crate::profile_factory::abstract_profile_factory::factory_for;
+use crate::profile_kind::ProfileKind;
+use crate::termination;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug)]
+pub enum RootCommand {
+    SwitchTo(ProfileKind),
     Exit,
 }
 
-struct AppProfile {
-    pub state_store: Box<dyn StateStore>,
-    pub tui_manager: Box<dyn TUImanager>,
-    pub egui_manager: Box<dyn EGUImanager>,
-
-    composition_rx: Option<mpsc::Receiver<ActionCompositionRoot>>,
-    cancel_token: CancellationToken,
-}
-
-impl AppProfile {
-    pub fn new(state_store: Box<dyn StateStore>, 
-               tui_manager: Box<dyn TUImanager>, 
-               egui_manager: Box<dyn EGUImanager>) -> Self {
-        Self {
-            state_store,
-            tui_manager,
-            egui_manager,
-            composition_rx: None,
-            cancel_token: CancellationToken::new(),
-        }
-    }
-}
-
-struct CompositionRoot { 
-    // в будущем стоит добавить termination для graceful shutdown как раз мы в init создаем нужные экземпляры
-    // получается что самим выключением занимается state_store любого профиля а все остальные модули включая композицию слушают
-    active_profile: Option<AppProfile>,
-    swap_profile: Option<AppProfile>,
-
-    // вот про него и речь
-    interrupt_rx: Option<broadcast::Receiver<Interrupted>>,
+pub struct CompositionRoot {
+    root_tx: mpsc::Sender<RootCommand>,
+    root_rx: mpsc::Receiver<RootCommand>,
+    active: Option<ProfileHandle>,
 }
 
 impl CompositionRoot {
-    fn new() -> Self {
-        Self {
-            active_profile: None,
-            swap_profile: None,
-            interrupt_rx: None,
-        }
+    pub fn new() -> Self {
+        let (root_tx, root_rx) = mpsc::channel(16);
+        Self { root_tx, root_rx, active: None }
     }
 
-    fn create_profile(&mut self, profile: Profiles) -> Result<()> {
-        // Не допускаем создание второго pending-профиля.
-        if self.swap_profile.is_some() {
-            bail!("Another profile is already being prepared");
-        }
+    // Главный цикл приложения
+    pub async fn run(mut self) -> anyhow::Result<()> {
+        // Стартуем с General профиля
+        let general = factory_for(ProfileKind::General).build(self.root_tx.clone())?;
+        self.active = Some(general.spawn());
 
-        let factory: Box<dyn AbstractProfileFactory> = match profile {
-            Profiles::General => Box::new(FactoryGeneral::new()),
-            Profiles::Editor => Box::new(FactoryEditor::new()),
-            Profiles::Hmi => Box::new(FactoryHmi::new()),
-            Profiles::Server => Box::new(FactoryServer::new()),
-        };
+        // Создаем переменную с ожиданием ОС сигнала
+        let os_signal = termination::wait_for_os_signal();
+        tokio::pin!(os_signal);
 
-        let state_store = factory.create_state_store();
-        let tui_manager = factory.create_tui_manager();
-        let egui_manager = factory.create_egui_manager();
+        let run_result: Result<()> = async {
+            loop {
+                tokio::select! {
+                    // Принимаем сигналы от Store текущего профиля
+                    command = self.root_rx.recv() => {
+                        match command {
+                            Some(RootCommand::SwitchTo(target)) => {
+                                self.switch(target).await?;
+                            }
 
-        self.swap_profile = Some(
-            AppProfile::new(state_store, tui_manager, egui_manager)
-        );
+                            Some(RootCommand::Exit) | None => {
+                                break;
+                            }
+                        }
+                    }
 
-        Ok(())
-    }
+                    // Ожидаем сигнал завершения ОС.
+                    signal = &mut os_signal => {
+                        let reason = signal?;
 
-    fn init() -> Result<()> {
-        // не допускаем инициализацию пустого профиля
-        let swap = self.swap_profile
-        .as_mut()
-        .ok_or_else(|| anyhow!("Swap profile does not exist"))?;
+                        eprintln!(
+                            "Received termination signal: {:?}",
+                            reason
+                        );
 
-        // получаем необходимые каналы
-        let (composition_tx, composition_rx) = mpsc::channel::<ActionCompositionRoot>(16);
-        let (terminator, mut interrupt_rx) = create_termination();
-        let tui_rx = swap.tui_manager.get();
-        let state_rx = swap.state_store.get();
-
-        // связываем и инициализируем
-        swap.state_store.init(
-            terminator, composition_tx, tui_rx, interrupt_rx.resubscribe(), swap.cancel_token.clone()
-        ).context("Failed to initialize StateStore")?;
-        swap.tui_manager.init(
-            state_rx, interrupt_rx.resubscribe(), swap.cancel_token.clone()
-        ).context("Failed to initialize TUI")?;
-        swap.egui_manager.init(
-            state_rx, interrupt_rx.resubscribe(), swap.cancel_token.clone()
-        ).context("Failed to initialize EGUI")?;
-
-        swap.composition_rx = Some(composition_rx);
-        Ok(())
-    }
-
-    fn start_active() {
-        let active = self.active_profile
-        .as_mut()
-        .ok_or_else(|| anyhow!("Active profile does not exist"))?;
-
-        active.state_store.start().context("Failed to start StateStore")?;
-        active.tui_manager.start().context("Failed to start TUI")?;
-        active.egui_manager.start().context("Failed to start EGUI")?;
-
-        Ok(())
-    }
-
-    fn main_loop(&mut self) {
-        tokio::select! {
-            Some(action) = profile_rx.recv() => match action {
-                ActionCompositionRoot::SwitchTo(profile) => {
-                    // даем команду на создание нового профиля
-                    self.create_profile(profile);
-                    // при успешном создании инициализируем новый профиль не мешая старому работать
-                    self.init();
-                    // при успешной инициализации останавливаем модули
-                    self.stop_active();
-                    // сразу после остановки меняем активный профиль на только что подготовленный
-                    self.swap();
-                    // запускаем их
-                    self.start_active();
+                        break;
+                    }
                 }
             }
-        }
-    }
+            Ok(())
+        }.await;
 
-    async fn stop_active(&mut self) -> Result<()> {
-        let Some(active) = self.active_profile.as_mut() else {
-            return Ok(());
-        };
+        // В любом случае останавливаем модули профиля
+        self.stop_active().await;
 
-        // Сначала останавливаем интерфейсы, затем источник данных.
-        active.cancel_token.cancel();
-
-        active.egui_manager.stop().await.context("Failed to stop EGUI")?;
-        active.tui_manager.stop().await.context("Failed to stop TUI")?;
-        active.state_store.stop().await.context("Failed to stop StateStore")?;
+        // Возвращаем ошибку основного цикла или остановки.
+        run_result?;
 
         Ok(())
     }
 
-    fn swap(&mut self) -> Result<()> {
-        // не допускаем инициализацию пустого профиля
-        let new_profile = self.swap_profile
-            .take()
-            .ok_or_else(|| anyhow!("Swap profile does not exist"))?;
+    async fn switch(&mut self, target: ProfileKind) -> anyhow::Result<()> {
+        // 1. Сначала СОБИРАЕМ новый. Если не вышло — старый продолжает работать.
+        let new_profile = factory_for(target).build(self.root_tx.clone())?;
 
-        let old_profile = self.active_profile.replace(new_profile);
+        // 2. Останавливаем старый.
+        self.stop_active().await;
 
-        // Старый профиль уже остановлен.
-        drop(old_profile);
-
+        // 3. Запускаем новый.
+        self.active = Some(new_profile.spawn());
         Ok(())
     }
 
-    async fn switch_profile(&mut self, profile: Profiles) -> Result<()> {
-        // 1. Создаём новый профиль.
-        self.create_profile(profile)?;
+    async fn stop_active(&mut self) {
+        let Some(handle) = self.active.take() else { return };
 
-        // 2. Инициализируем новый профиль.
-        if let Err(error) = self.init() {
-            // Не оставляем частично инициализированные модули.
-            if let Some(swap) = self.swap_profile.as_mut() {
-                let _ = swap.stop().await;
-            }
+        handle.cancel.cancel();
 
-            self.swap_profile = None;
-
-            return Err(error.context("Profile initialization failed"));
+        let mut join = handle.join;
+        if tokio::time::timeout(STOP_TIMEOUT, &mut join).await.is_err() {
+            // Профиль завис. Прерываем принудительно, drop освободит ресурсы.
+            join.abort();
         }
-
-        // 3. Останавливаем старый профиль.
-        if let Err(error) = self.stop_active().await {
-            if let Some(swap) = self.pending_profile.as_mut() {
-                let _ = pending.stop().await;
-            }
-
-            self.pending_profile = None;
-
-            return Err(error.context("Failed to stop active profile"));
-        }
-
-        // 4. Меняем профили местами.
-        self.swap()?;
-
-        // 5. Запускаем новый профиль.
-        if let Err(error) = self.start_active() {
-            return Err(error.context("Failed to start new profile"));
-        }
-
-        Ok(())
     }
 }

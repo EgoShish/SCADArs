@@ -1,4 +1,6 @@
 mod component;
 
 pub mod input_box;
-pub use component::{Component, ComponentRender};
+pub mod button;
+pub mod usage;
+pub use component::{ComponentWidget, ComponentRender, ComponentPage};

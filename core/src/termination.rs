@@ -1,49 +1,53 @@
-#[cfg(unix)]
-use tokio::signal::unix::signal;
-use tokio::sync::broadcast;
+use std::io;
 
-#[derive(Debug, Clone)]
-pub enum Interrupted {
-    OsSigInt,
-    UserInt,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminationReason {
+    UserInterrupt,       // Ctrl+C / Ctrl+Break
+    ConsoleClosed,       // Закрытие окна консоли Windows
+    TerminalHangup,      // SIGHUP в Unix
+    ProcessTerminated,   // SIGTERM в Unix
+    SystemSessionEnding, // Завершение сеанса или выключение Windows
 }
 
-#[derive(Debug, Clone)]
-pub struct Terminator {
-    interrupt_tx: broadcast::Sender<Interrupted>,
-}
+/// Ожидает первый сигнал завершения от операционной системы.
+pub async fn wait_for_os_signal() -> io::Result<TerminationReason> {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
 
-impl Terminator {
-    pub fn new(interrupt_tx: broadcast::Sender<Interrupted>) -> Self {
-        Self { interrupt_tx }
+        let mut ctrl_c = windows::ctrl_c()?;
+        let mut ctrl_break = windows::ctrl_break()?;
+        let mut ctrl_close = windows::ctrl_close()?;
+        let mut ctrl_shutdown = windows::ctrl_shutdown()?;
+        let mut ctrl_logoff = windows::ctrl_logoff()?;
+
+        tokio::select! {
+            _ = ctrl_c.recv() => Ok(TerminationReason::UserInterrupt),
+            _ = ctrl_break.recv() => Ok(TerminationReason::UserInterrupt),
+            _ = ctrl_close.recv() => Ok(TerminationReason::ConsoleClosed),
+            _ = ctrl_shutdown.recv() => Ok(TerminationReason::SystemSessionEnding),
+            _ = ctrl_logoff.recv() => Ok(TerminationReason::SystemSessionEnding),
+        }
     }
-
-    pub fn terminate(&mut self, interrupted: Interrupted) -> anyhow::Result<()> {
-        self.interrupt_tx.send(interrupted)?;
-
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-async fn terminate_by_unix_signal(mut terminator: Terminator) {
-    let mut interrupt_signal = signal(tokio::signal::unix::SignalKind::interrupt())
-        .expect("failed to create interrupt signal stream");
-
-    interrupt_signal.recv().await;
-
-    terminator
-        .terminate(Interrupted::OsSigInt)
-        .expect("failed to send interrupt signal");
-}
-
-// create a broadcast channel for retrieving the application kill signal
-pub fn create_termination() -> (Terminator, broadcast::Receiver<Interrupted>) {
-    let (tx, rx) = broadcast::channel(1);
-    let terminator = Terminator::new(tx);
 
     #[cfg(unix)]
-    tokio::spawn(terminate_by_unix_signal(terminator.clone()));
+    {
+        use tokio::signal::unix::{signal, SignalKind};
 
-    (terminator, rx)
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+
+        tokio::select! {
+            _ = sigint.recv() => Ok(TerminationReason::UserInterrupt),
+            _ = sigterm.recv() => Ok(TerminationReason::ProcessTerminated),
+            _ = sighup.recv() => Ok(TerminationReason::TerminalHangup),
+        }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(TerminationReason::UserInterrupt)
+    }
 }

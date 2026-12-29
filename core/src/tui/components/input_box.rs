@@ -1,15 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
-    prelude::{Backend, Rect},
+    prelude::{Rect},
     style::{Color, Style, Stylize},
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::state_store::{action::Action, State};
-
-use super::{Component, ComponentRender};
+use super::{ComponentWidget, ComponentRender};
 
 pub struct InputBox {
     /// Current value of the input box
@@ -19,6 +16,14 @@ pub struct InputBox {
 }
 
 impl InputBox {
+    fn new() -> 
+    Self {
+        Self {
+            text: String::new(),
+            cursor_position: 0,
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -85,26 +90,8 @@ impl InputBox {
     }
 }
 
-impl Component for InputBox {
-    fn new(_state: &State, _action_tx: UnboundedSender<Action>) -> 
-    Self {
-        Self {
-            //
-            text: String::new(),
-            cursor_position: 0,
-        }
-    }
-
-    fn move_with_state(self, _state: &State) -> Self
-    where
-        Self: Sized,
-    {
-        Self { ..self }
-    }
-
-    fn name(&self) -> &str {
-        "Input Box"
-    }
+impl ComponentWidget for InputBox {
+    fn name(&self) -> &str {"InputBox"}
 
     fn handle_key_event(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
@@ -137,8 +124,7 @@ pub struct RenderProps {
 }
 
 impl ComponentRender<RenderProps> for InputBox {
-    fn render<B: Backend>(&self, frame: &mut Frame<B>, 
-    	props: RenderProps) {
+    fn render(&self, frame: &mut Frame, props: RenderProps) {
         let input = Paragraph::new(self.text.as_str())
             .style(Style::default().fg(Color::Yellow))
             .block(

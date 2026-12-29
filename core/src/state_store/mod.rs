@@ -1,7 +1,8 @@
-pub use self::state::*;
-pub use self::state_store::StateStore;
+// core/src/state_store/mod.rs
 
-pub mod action;
-mod state;
-#[allow(clippy::module_inception)]
-mod state_store;
+pub mod profile_general;
+
+// В будущем здесь будут:
+// pub mod profile_editor;
+// pub mod profile_hmi;
+// pub mod profile_server;
